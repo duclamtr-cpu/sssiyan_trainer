@@ -14,6 +14,11 @@
 
 #define D3D12HOOK_INTERNAL(X) D3D12Hook::skip_detours([&]() X)
 
+#include "reframework/API.h"
+extern const REFrameworkPluginInitializeParam* g_ref_param;
+void d3d12hook_ref_on_present();
+void d3d12hook_ref_on_device_reset();
+
 class D3D12Hook
 {
 public:
@@ -111,6 +116,15 @@ public:
         return m_is_using_proton_swapchain;
     }
 
+    // macOS/Wine (D3DMetal): instead of hooking Present ourselves (which fights REFramework's hook),
+    // REFramework drives our frame through its plugin on_present / on_device_reset callbacks.
+    bool is_ref_driven() const {
+        return m_ref_driven;
+    }
+
+    friend void d3d12hook_ref_on_present();
+    friend void d3d12hook_ref_on_device_reset();
+
 protected:
     ID3D12Device4* m_device{ nullptr };
     IDXGISwapChain3* m_swap_chain{ nullptr };
@@ -130,6 +144,7 @@ protected:
     bool m_hooked{ false };
     bool m_is_phase_1{ true };
     bool m_inside_present{ false };
+    bool m_ref_driven{ false };
 
     std::unique_ptr<PointerHook> m_present_hook{};
     std::unique_ptr<PointerHook> m_resize_buffers_hook{};

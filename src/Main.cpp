@@ -5,6 +5,7 @@
 #include <sol/sol.hpp>
 #include "reframework/API.hpp"
 #include "ModFramework.hpp"
+#include "D3D12Hook.hpp"
 #include "Mods.hpp"
 HMODULE g_dinput = 0;
 std::mutex g_load_mutex{};
@@ -12,6 +13,7 @@ extern lua_State* g_lua{nullptr};
 
 
 bool ModFramework::m_ref_lua_enabled{ false };
+const REFrameworkPluginInitializeParam* g_ref_param{ nullptr };
 
 void failed() {
     MessageBox(0, "Collab Trainer: Unable to load the original dinput8.dll. Please report this to the developer.", "Collab Trainer", 0);
@@ -77,6 +79,10 @@ void on_lua_state_destroyed(lua_State* l) {
 extern "C" __declspec(dllexport) bool reframework_plugin_initialize(const REFrameworkPluginInitializeParam * param) {
     reframework::API::initialize(param);
     const auto functions = param->functions; //get functions from reframework.dll
+
+    g_ref_param = param;
+    functions->on_present([]() { d3d12hook_ref_on_present(); });
+    functions->on_device_reset([]() { d3d12hook_ref_on_device_reset(); });
 
     functions->on_lua_state_created(on_lua_state_created);
     functions->on_lua_state_destroyed(on_lua_state_destroyed);

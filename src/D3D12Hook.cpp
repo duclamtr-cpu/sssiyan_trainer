@@ -7,6 +7,7 @@
 #include "D3D12Hook.hpp"
 
 #include "ModFramework.hpp"
+#include "reframework/API.h"
 
 bool D3D12Hook::s_execute_present_detour{ true };
 bool D3D12Hook::s_execute_resize_buffer_detour{ true };
@@ -57,6 +58,14 @@ bool D3D12Hook::hook() {
     spdlog::info("Hooking D3D12");
 
     g_d3d12_hook = this;
+
+    if (is_wine_on_macos() && g_ref_param != nullptr && g_ref_param->renderer_data != nullptr) {
+        spdlog::info("[D3D12] Wine on macOS with REFramework: using REFramework's Present (no own D3D12 hooks)");
+        m_ref_driven = true;
+        m_hooked = true;
+        m_is_phase_1 = false;
+        return true;
+    }
 
     IDXGISwapChain1* swap_chain1{ nullptr };
     IDXGISwapChain3* swap_chain{ nullptr };
@@ -427,6 +436,11 @@ bool D3D12Hook::unhook() {
 		return true;
 	}
 
+	if (m_ref_driven) {
+		m_hooked = false;
+		return true;
+	}
+
     spdlog::info("[D3D12] Unhookin D3D12!");
 
     utility::ThreadSuspender suspender{};
@@ -754,3 +768,65 @@ HRESULT WINAPI D3D12Hook::resize_target(IDXGISwapChain3* swap_chain, const DXGI_
     return create_swap_chain_fn(factory, device, hwnd, desc, p_fullscreen_desc, p_restrict_to_output, swap_chain);
 }*/
 
+
+
+// ---- REFramework-driven frame (macOS/Wine) ----
+void d3d12hook_ref_on_present() {
+    auto d3d12 = g_d3d12_hook;
+
+    if (d3d12 == nullptr || !d3d12->m_ref_driven || !g_framework || g_ref_param == nullptr || g_ref_param->renderer_data == nullptr) {
+        return;
+    }
+
+    const auto rd = g_ref_param->renderer_data;
+
+    if (rd->renderer_type != REFRAMEWORK_RENDERER_D3D12 || rd->swapchain == nullptr || rd->command_queue == nullptr) {
+        return;
+    }
+
+    std::scoped_lock _{ g_framework->get_hook_monitor_mutex() };
+
+    static bool s_logged = false;
+    if (!s_logged) {
+        spdlog::info("[D3D12] First REFramework-driven frame: swapchain {:x} queue {:x}", (uintptr_t)rd->swapchain, (uintptr_t)rd->command_queue);
+        s_logged = true;
+    }
+
+    auto swap_chain = (IDXGISwapChain3*)rd->swapchain;
+    d3d12->m_swap_chain = swap_chain;
+
+    if (d3d12->m_device == nullptr) {
+        swap_chain->GetDevice(IID_PPV_ARGS(&d3d12->m_device));
+    }
+
+    d3d12->m_command_queue = (ID3D12CommandQueue*)rd->command_queue;
+
+    if (d3d12->m_swapchain_0 == nullptr) {
+        d3d12->m_swapchain_0 = swap_chain;
+    }
+
+    if (d3d12->m_on_present) {
+        d3d12->m_on_present(*d3d12);
+    }
+}
+
+void d3d12hook_ref_on_device_reset() {
+    auto d3d12 = g_d3d12_hook;
+
+    if (d3d12 == nullptr || !d3d12->m_ref_driven || !g_framework || d3d12->m_swap_chain == nullptr) {
+        return;
+    }
+
+    std::scoped_lock _{ g_framework->get_hook_monitor_mutex() };
+
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+    d3d12->m_swap_chain->GetDesc1(&desc);
+    d3d12->m_display_width = desc.Width;
+    d3d12->m_display_height = desc.Height;
+
+    spdlog::info("[D3D12] REFramework device reset ({}x{})", desc.Width, desc.Height);
+
+    if (d3d12->m_on_resize_buffers) {
+        d3d12->m_on_resize_buffers(*d3d12, desc.Width, desc.Height);
+    }
+}
