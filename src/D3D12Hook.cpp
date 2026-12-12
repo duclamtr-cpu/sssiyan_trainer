@@ -1,3 +1,5 @@
+#include <thread>
+#include <chrono>
 #include <cstring>
 #include <optional>
 #include <spdlog/spdlog.h>
@@ -58,6 +60,20 @@ bool D3D12Hook::hook() {
     spdlog::info("Hooking D3D12");
 
     g_d3d12_hook = this;
+
+    // REFramework only initializes its plugins (and gives us g_ref_param) after its own D3D12 hook works,
+    // so on macOS wait for it instead of hooking Present ourselves first (which would starve REFramework).
+    if (is_wine_on_macos() && g_ref_param == nullptr) {
+        spdlog::info("[D3D12] Wine on macOS: waiting for REFramework to initialize this plugin...");
+
+        for (int i = 0; i < 1200 && g_ref_param == nullptr; ++i) { // up to ~120 s
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+
+        if (g_ref_param == nullptr) {
+            spdlog::warn("[D3D12] REFramework did not initialize the plugin in time, falling back to own hooks");
+        }
+    }
 
     if (is_wine_on_macos() && g_ref_param != nullptr && g_ref_param->renderer_data != nullptr) {
         spdlog::info("[D3D12] Wine on macOS with REFramework: using REFramework's Present (no own D3D12 hooks)");
