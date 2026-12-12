@@ -1,3 +1,5 @@
+#include <cstring>
+#include <optional>
 #include <spdlog/spdlog.h>
 #include <utility/Module.hpp>
 #include <utility/Thread.hpp>
@@ -12,6 +14,39 @@ bool D3D12Hook::s_execute_resize_target_detour{ true };
 //bool D3D12Hook::m_execute_create_swap_chain_detour{ true };
 
 static D3D12Hook* g_d3d12_hook = nullptr;
+
+// ---- macOS / Wine (CrossOver, Sikarugir, Whisky) with D3DMetal support ----
+// Ported from the REFramework-Mac-crossover fork. Under D3DMetal:
+//  * the "unhook D3D12CreateDevice from on-disk bytes" dance crashes (D3DMetal's d3d12.dll is not a normal PE on disk)
+//  * the dummy swapchain stores an interior pointer into the command queue (e.g. queue + 0x58), not the queue itself
+static bool is_wine_on_macos() {
+    static const bool result = []() {
+        const auto ntdll = GetModuleHandleA("ntdll.dll");
+
+        if (ntdll == nullptr || GetProcAddress(ntdll, "wine_get_version") == nullptr) {
+            return false;
+        }
+
+        using wine_get_host_version_t = void(__cdecl*)(const char** sysname, const char** release);
+        const auto wine_get_host_version = (wine_get_host_version_t)GetProcAddress(ntdll, "wine_get_host_version");
+
+        if (wine_get_host_version == nullptr) {
+            return false;
+        }
+
+        const char* sysname = nullptr;
+        const char* release = nullptr;
+        wine_get_host_version(&sysname, &release);
+
+        const bool is_macos = sysname != nullptr && strcmp(sysname, "Darwin") == 0;
+        spdlog::info("[D3D12] Wine detected, host: {} -> macOS/D3DMetal paths {}", sysname != nullptr ? sysname : "?", is_macos ? "enabled" : "disabled");
+        return is_macos;
+    }();
+
+    return result;
+}
+
+static intptr_t s_wine_cq_delta = 0; // (real queue pointer) - (pointer stored in the swapchain)
 
 D3D12Hook::~D3D12Hook() {
     g_d3d12_hook = nullptr;
@@ -56,8 +91,37 @@ bool D3D12Hook::hook() {
 
     spdlog::info("Creating dummy device");
 
+	const bool wine_mac = is_wine_on_macos();
+
+	if (wine_mac) {
+		// No unhook dance under D3DMetal: create the dummy device on an enumerated adapter directly
+		spdlog::info("[D3D12] Wine on macOS: creating dummy device on an enumerated adapter (no unhook dance)");
+
+		IUnknown* adapter_unk = nullptr;
+		const auto dxgi_mod = LoadLibraryA("dxgi.dll");
+		auto create_factory1 = dxgi_mod ? (decltype(CreateDXGIFactory1)*)GetProcAddress(dxgi_mod, "CreateDXGIFactory1") : nullptr;
+		IDXGIFactory1* tmp_factory = nullptr;
+		IDXGIAdapter1* adapter = nullptr;
+
+		if (create_factory1 != nullptr && SUCCEEDED(create_factory1(IID_PPV_ARGS(&tmp_factory))) && tmp_factory != nullptr) {
+			if (SUCCEEDED(tmp_factory->EnumAdapters1(0, &adapter))) {
+				adapter_unk = adapter;
+			}
+		}
+
+		const auto hr = d3d12_create_device(adapter_unk, feature_level, IID_PPV_ARGS(&device));
+
+		if (adapter != nullptr) adapter->Release();
+		if (tmp_factory != nullptr) tmp_factory->Release();
+
+		if (FAILED(hr)) {
+			spdlog::error("[D3D12] Failed to create D3D12 Dummy device (Wine path): {:x}", (uint32_t)hr);
+			return false;
+		}
+	}
+
 	// Get the original on-disk bytes of the D3D12CreateDevice export
-	const auto original_bytes = utility::get_original_bytes(d3d12_create_device);
+	const auto original_bytes = wine_mac ? std::nullopt : utility::get_original_bytes(d3d12_create_device);
 
 	// Temporarily unhook D3D12CreateDevice
 	// it allows compatibility with ReShade and other overlays that hook it
@@ -80,7 +144,7 @@ bool D3D12Hook::hook() {
 		spdlog::info("[D3D12] Restoring hooked bytes for D3D12CreateDevice");
 		memcpy(d3d12_create_device, hooked_bytes.data(), hooked_bytes.size());
 	}
-	else { // D3D12CreateDevice is not hooked
+	else if (!wine_mac) { // D3D12CreateDevice is not hooked
 		if (FAILED(d3d12_create_device(nullptr, feature_level, IID_PPV_ARGS(&device)))) {
 			spdlog::error("[D3D12] Failed to create D3D12 Dummy device");
 			return false;
@@ -254,9 +318,35 @@ bool D3D12Hook::hook() {
         }
     }
 
+    // Wine/D3DMetal: the swapchain holds a pointer INTO our queue object (e.g. queue + 0x58).
+    // Match it by address range only (no calls through it) and remember the delta.
+    s_wine_cq_delta = 0;
+
+    if (m_command_queue_offset_list.empty() && is_wine_on_macos()) {
+        constexpr uintptr_t WINE_CQ_INTERIOR_RANGE = 0x400;
+        const auto cq = (uintptr_t)command_queue;
+
+        for (size_t i = 0; i < 512 * sizeof(void*); i += sizeof(void*)) {
+            const auto base = (uintptr_t)swap_chain + i;
+
+            if (IsBadReadPtr((void*)base, sizeof(void*))) {
+                break;
+            }
+
+            const auto data = *(uintptr_t*)base;
+
+            if (data > cq && data < cq + WINE_CQ_INTERIOR_RANGE) {
+                m_command_queue_offset_list.push_back(i);
+                s_wine_cq_delta = (intptr_t)(cq - data);
+                spdlog::info("[D3D12] Wine: found interior command queue pointer at offset {:x} (queue + 0x{:x})", i, data - cq);
+                break;
+            }
+        }
+    }
+
     // Scan throughout the swapchain for a valid pointer to scan through
     // this is usually only necessary for Proton
-    if (m_command_queue_offset_list.empty()) {
+    if (m_command_queue_offset_list.empty() && !is_wine_on_macos()) {
         for (uintptr_t base = 0; base < 512 * sizeof(void*); base += sizeof(void*)) { //8 byte aligned search
             const auto pre_scan_base = (uintptr_t)swap_chain + base;
 
@@ -480,6 +570,11 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, UINT sync_interva
                     }
 
                     d3d12->m_command_queue = *(ID3D12CommandQueue**)((uintptr_t)swap_chain + d3d12->m_command_queue_offset);
+                }
+
+                // Wine/D3DMetal: map the stored interior pointer back to the real queue (plain arithmetic, no COM calls)
+                if (s_wine_cq_delta != 0 && d3d12->m_command_queue != nullptr) {
+                    d3d12->m_command_queue = (ID3D12CommandQueue*)((uintptr_t)d3d12->m_command_queue + s_wine_cq_delta);
                 }
             }
 
