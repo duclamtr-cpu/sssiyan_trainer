@@ -503,6 +503,20 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, UINT sync_interva
 		d3d12->m_is_phase_1 = false;
 	}
 
+	// Wine/D3DMetal: Present re-enters through the shared vtable (D3DMetal's wrapper and REFramework's own
+	// Present hook both sit in the chain). Just pass nested calls through to the original. Returning S_OK
+	// without presenting (below) leaves the screen black, and reading on-disk bytes crashes under D3DMetal.
+	if (g_d3d12_internal_inside_present > 0 && is_wine_on_macos()) {
+		if ((uintptr_t)present_fn != (uintptr_t)D3D12Hook::present) {
+			g_d3d12_internal_inside_present++;
+			const auto result = present_fn(swap_chain, sync_interval, flags);
+			g_d3d12_internal_inside_present--;
+			return result;
+		}
+
+		return last_d3d12_present_result;
+	}
+
 	if (g_d3d12_internal_inside_present > 0) {
     		auto original_bytes = utility::get_original_bytes(Address{ present_fn });
 
