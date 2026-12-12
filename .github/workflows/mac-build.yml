@@ -23,8 +23,8 @@ jobs:
       - name: Collect
         shell: pwsh
         run: |
-          Get-ChildItem -Recurse build64 -Filter sssiyan.dll | Select-Object -First 1 | Copy-Item -Destination sssiyan.dll
-          Get-ChildItem -Recurse build64 -Filter sssiyan.pdb | Select-Object -First 1 | Copy-Item -Destination sssiyan.pdb -ErrorAction SilentlyContinue
+          Get-ChildItem -Recurse build64,fluffymod -Filter sssiyan.dll | Select-Object -First 1 | Copy-Item -Destination sssiyan.dll
+          Get-ChildItem -Recurse build64,fluffymod -Filter sssiyan.pdb | Select-Object -First 1 | Copy-Item -Destination sssiyan.pdb -ErrorAction SilentlyContinue
           Get-ChildItem sssiyan.*
 
       - name: Publish test release
